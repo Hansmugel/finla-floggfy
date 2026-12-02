@@ -1,0 +1,164 @@
+#include "telemetry_crash.h"
+#include "../tooling/windows_last_error.h"
+#include "../tooling/spotify_child_process.h"
+#include "telemetry_crash_command.h"
+#include "../vendor/minhook/include/MinHook.h"
+#include <windows.h>
+#include <atomic>
+#include <cstring>
+
+// Launcher child loading and crash filtering share the Kernel32 entry point.
+// Spotify's core DLL can also call the KernelBase entry through an API set.
+// Crashpad handler_main.cc creates its upload thread only when options.url is
+// nonempty, while its local exception handler/database still initialize:
+// https://chromium.googlesource.com/crashpad/crashpad/+/refs/heads/main/handler/handler_main.cc
+// The installed Spotify handler's --help confirms these documented URL, database
+// and initial-client-data options. This hook changes no on-disk settings.
+namespace privacy {
+namespace {
+using CreateProcess=decltype(&CreateProcessW);
+std::atomic<CreateProcess> original_create{nullptr},original_native_create{nullptr};
+std::atomic<bool> requested{false},active{false},block_dumps{false};
+std::atomic<std::uint64_t> sanitized{0},without_url{0},failures{0},unmatched{0},local_dumps_blocked{0};
+std::wstring expected_handler,expected_spotify;
+void* hook_target=nullptr;
+void* native_hook_target=nullptr;
+bool attempted=false,prepared=false;
+std::wstring_view Filename(std::wstring_view path) {
+ const auto slash=path.find_last_of(L"/\\");
+ return slash==path.npos?path:path.substr(slash+1);
+}
+std::wstring LaunchExecutable(LPCWSTR application,LPCWSTR command) {
+ if(application&&*application)return application;
+ return command?crash_command::ExecutableArgument(command):L"";
+}
+bool IsCrashpadLaunch(std::wstring_view executable,LPCWSTR command) {
+ return crash_command::ExactExecutable(expected_handler,executable)||
+  (command&&crash_command::ExactExecutable(expected_spotify,executable)&&crash_command::EmbeddedHandler(command));
+}
+BOOL BlockCrashpadLaunch(win32::LastError& error) {
+ ++local_dumps_blocked;
+ error.value=ERROR_ACCESS_DISABLED_BY_POLICY;
+ return FALSE;
+}
+BOOL WINAPI CreateCrashProcess(LPCWSTR application,LPWSTR command,
+ LPSECURITY_ATTRIBUTES process_attributes,LPSECURITY_ATTRIBUTES thread_attributes,
+ BOOL inherit,DWORD flags,LPVOID environment,LPCWSTR directory,
+ LPSTARTUPINFOW startup,LPPROCESS_INFORMATION process) {
+ win32::LastError error;
+ std::wstring replacement;
+ bool changed=false,no_url=false;
+ const bool strip_urls=requested.load(std::memory_order_acquire);
+ const bool suppress_dumps=block_dumps.load(std::memory_order_acquire);
+ if(strip_urls||suppress_dumps){
+  try{
+   const auto executable=LaunchExecutable(application,command);
+   if(suppress_dumps&&IsCrashpadLaunch(executable,command))return BlockCrashpadLaunch(error);
+   if(strip_urls&&crash_command::ExactExecutable(expected_handler,executable)){
+    if(command){
+     const auto result=crash_command::StripUploadUrl(command,replacement);
+     changed=result==crash_command::Rewrite::Changed;
+     no_url=result==crash_command::Rewrite::Unchanged;
+     if(result==crash_command::Rewrite::Invalid)++failures;
+    }else no_url=true;
+   }else if(strip_urls&&crash_command::ExactExecutable(L"crashpad_handler.exe",Filename(executable)))++unmatched;
+  }catch(...){++failures;}
+ }
+ // For allowed launches, everything apart from the handler URL is forwarded,
+ // including caller-owned startup/process structures and native failure codes.
+ SetLastError(error.value);
+ const BOOL result=spotify_child::Create(original_create.load(std::memory_order_acquire),application,changed?replacement.data():command,
+  process_attributes,thread_attributes,inherit,flags,environment,directory,startup,process);
+ error.value=GetLastError();
+ if(result){if(changed)++sanitized;else if(no_url)++without_url;}
+ return result;
+}
+BOOL WINAPI CreateNativeCrashProcess(LPCWSTR application,LPWSTR command,
+ LPSECURITY_ATTRIBUTES process_attributes,LPSECURITY_ATTRIBUTES thread_attributes,
+ BOOL inherit,DWORD flags,LPVOID environment,LPCWSTR directory,
+ LPSTARTUPINFOW startup,LPPROCESS_INFORMATION process) {
+ win32::LastError error;
+ try {
+  if(IsCrashpadLaunch(LaunchExecutable(application,command),command))return BlockCrashpadLaunch(error);
+ }catch(...){++failures;}
+ SetLastError(error.value);
+ const BOOL result=original_native_create.load(std::memory_order_acquire)(application,command,
+  process_attributes,thread_attributes,inherit,flags,environment,directory,startup,process);
+ error.value=GetLastError();
+ return result;
+}
+bool QueueLaunchHook(FARPROC address,CreateProcess detour,void*& target,std::atomic<CreateProcess>& entry) {
+ if(!address)return false;
+ void* candidate=nullptr;
+ static_assert(sizeof(address)==sizeof(candidate));
+ std::memcpy(&candidate,&address,sizeof(candidate));
+ void* trampoline=nullptr;
+ if(MH_CreateHook(candidate,reinterpret_cast<void*>(detour),&trampoline)!=MH_OK)return false;
+ CreateProcess original=nullptr;
+ static_assert(sizeof(original)==sizeof(trampoline));
+ std::memcpy(&original,&trampoline,sizeof(original));
+ entry.store(original,std::memory_order_release);
+ if(MH_QueueEnableHook(candidate)!=MH_OK){
+  MH_QueueDisableHook(candidate);MH_RemoveHook(candidate);return false;
+ }
+ target=candidate;
+ return true;
+}
+}
+bool PrepareCrash(bool preference,HMODULE floggfy_module,int child_mode,bool block_local_dumps) noexcept {
+ win32::LastError error;
+ if(attempted)return false;
+ attempted=true;requested.store(preference,std::memory_order_release);
+ block_dumps.store(block_local_dumps,std::memory_order_release);
+ const bool load_children=spotify_child::Configure(floggfy_module,
+   child_mode<0?spotify_child::ConfiguredMode(floggfy_module):child_mode);
+ if(!preference&&!load_children&&!block_local_dumps)return false;
+ try{
+  wchar_t module[32768];
+  const DWORD length=GetModuleFileNameW(nullptr,module,32768);
+  if(!length||length>=32768)return false;
+  const std::wstring_view host(module,length);
+  if(!load_children&&!crash_command::ExactExecutable(L"Spotify.exe",Filename(host)))return false;
+  const auto slash=host.find_last_of(L"/\\");
+  if(slash==host.npos)return false;
+  if(preference||block_local_dumps){
+   const std::wstring folder(host.substr(0,slash+1));
+   expected_handler=folder+L"crashpad_handler.exe";
+   expected_spotify=folder+L"Spotify.exe";
+  }
+  const auto initialized=MH_Initialize();
+  if(initialized!=MH_OK&&initialized!=MH_ERROR_ALREADY_INITIALIZED)return false;
+  const auto address=GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"CreateProcessW");
+  if(!QueueLaunchHook(address,CreateCrashProcess,hook_target,original_create))return false;
+  if(block_local_dumps){
+   const auto native=GetModuleHandleW(L"KernelBase.dll");
+   const auto direct=native?GetProcAddress(native,"CreateProcessW"):nullptr;
+   // The native route only screens Crashpad, so an allowed launch can never
+   // re-enter the launcher's child-loading path through both entry points.
+   if(direct&&direct!=address)
+    QueueLaunchHook(direct,CreateNativeCrashProcess,native_hook_target,original_native_create);
+  }
+  prepared=true;return true;
+ }catch(...){return false;}
+}
+void FinalizeCrash(bool applied) noexcept {
+ win32::LastError error;
+ if(!prepared)return;
+ prepared=false;
+ if(applied){active.store(true,std::memory_order_release);return;}
+ // A failed shared application may have activated an earlier hook. Clear its
+ // queued intent and disable it, retaining the trampoline for in-flight calls.
+ for(auto* target:{hook_target,native_hook_target})if(target){
+  MH_QueueDisableHook(target);
+  MH_DisableHook(target);
+ }
+ active.store(false,std::memory_order_release);
+}
+CrashStatus GetCrashStatus() noexcept {
+ const auto child=spotify_child::GetStatus();
+ return {requested.load(std::memory_order_acquire),active.load(std::memory_order_acquire),
+  sanitized.load(std::memory_order_relaxed),without_url.load(std::memory_order_relaxed),
+  failures.load(std::memory_order_relaxed),unmatched.load(std::memory_order_relaxed),
+  child.enabled,child.loaded,child.failed,child.unsupported_debug,local_dumps_blocked.load(std::memory_order_relaxed)};
+}
+}
