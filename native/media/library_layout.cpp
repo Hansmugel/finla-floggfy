@@ -19,33 +19,40 @@ static std::wstring Safe(std::wstring s,const wchar_t* fallback) {
     return s;
 }
 static std::wstring RelativeDirectory(const Catalog& c) {
-    std::wstring path;
-    auto component=[&](const std::wstring& value,const wchar_t* fallback) {
-        path+=Safe(value,fallback);
-        path+=L'\\';
-    };
-    const auto& folder_artist=c.folder_artist.empty()?c.artist:c.folder_artist;
     switch(c.kind) {
-        case MediaKind::Music: path=L"Music\\Artists\\";component(folder_artist,L"Unknown Artist");break;
-        case MediaKind::Compilation: path=L"Music\\Compilations\\";break;
-        case MediaKind::Soundtrack: path=L"Music\\Soundtracks\\";break;
-        case MediaKind::VariousArtists: path=L"Music\\Various Artists\\";break;
-        case MediaKind::Audiobook:
-            path=L"Audiobooks\\";
+        case MediaKind::Music:
+        case MediaKind::Compilation:
+        case MediaKind::Soundtrack:
+        case MediaKind::VariousArtists:
+            return L"";
+
+        case MediaKind::Audiobook: {
+            std::wstring path=L"Audiobooks\\";
+            auto component=[&](const std::wstring& value,const wchar_t* fallback) {
+                path+=Safe(value,fallback);
+                path+=L'\\';
+            };
             component(c.author.empty()?c.artist:c.author,L"Unknown Author");
             if(!c.series.empty())component(c.series,L"Series");
             component(c.book.empty()?c.album:c.book,L"Unknown Book");
             return path;
-        case MediaKind::Podcast:
-            path=L"Podcasts\\";
+        }
+
+        case MediaKind::Podcast: {
+            std::wstring path=L"Podcasts\\";
+            auto component=[&](const std::wstring& value,const wchar_t* fallback) {
+                path+=Safe(value,fallback);
+                path+=L'\\';
+            };
             component(c.show.empty()?c.album:c.show,L"Unknown Podcast");
             if(c.episode_year)path+=std::to_wstring(c.episode_year)+L'\\';
             return path;
+        }
+
         case MediaKind::MusicVideo: return L"Music Videos\\";
         case MediaKind::Concert: return L"Concerts\\";
     }
-    if(!path.empty())component(c.album,L"Unknown Album");
-    return path;
+    return L"";
 }
 std::wstring TrackNumberPrefix(unsigned track) {
     if(!track)return {};
